@@ -1,6 +1,9 @@
 '''
 Author: Carole Mahood - based on original gp script written by Mark McGirr   
-Purpose: To check if all SLRP plans/objectives in the BCGW have layer files in the layer library
+Purpose: To find the highest sequential PROVID number across both legal and
+         non-legal OGMA feature classes for a given prefix, then update
+         empty/null records in the non-legal feature class with the next
+         sequential values.
          
 Date: January 8, 2017
 

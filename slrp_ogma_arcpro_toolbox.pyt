@@ -220,9 +220,24 @@ class UpdateSeqNumOgmaLegalandNon(object):
         return
 
     def updateMessages(self, parameters):
+        prefix_param = parameters[4]
+        if prefix_param.valueAsText:
+            val = prefix_param.valueAsText
+            if not val.endswith("_"):
+                prefix_param.setWarningMessage(
+                    "Prefix should end with an underscore (e.g. CAR_RCA_)."
+                )
+            elif "'" in val:
+                prefix_param.setErrorMessage(
+                    "Prefix must not contain single-quote characters."
+                )
+            else:
+                prefix_param.clearMessage()
         return
 
     def execute(self, parameters, messages):
+        import uuid
+
         arcpy.env.overwriteOutput = True
 
         fc_1 = parameters[0].valueAsText
@@ -233,136 +248,162 @@ class UpdateSeqNumOgmaLegalandNon(object):
         is_new_prefix = parameters[5].value  # bool
         just_display = parameters[6].value   # bool
 
-        arcpy.AddMessage(f"Non-Legal FC: {fc_1}")
-        arcpy.AddMessage(f"Non-Legal Field: {field_1}")
-        arcpy.AddMessage(f"Legal FC: {fc_2}")
-        arcpy.AddMessage(f"Legal Field: {field_2}")
-        arcpy.AddMessage(f"Prefix: {prefix}")
-        arcpy.AddMessage(f"Is a new prefix? {is_new_prefix}")
-        arcpy.AddMessage(f"Just display value, don't update? {just_display}\n")
+        # Sanitize prefix for safe SQL interpolation
+        safe_prefix = prefix.replace("'", "''")
 
-        # Check if prefix already exists in either FC
-        where_1 = f"{arcpy.AddFieldDelimiters(fc_1, field_1)} LIKE '{prefix}%'"
-        arcpy.management.MakeFeatureLayer(fc_1, "fc_1_lyr", where_1)
-        count_1 = int(arcpy.management.GetCount("fc_1_lyr")[0])
+        # Unique layer names to avoid collisions across runs
+        uid = uuid.uuid4().hex[:8]
+        lyr_1 = f"fc1_prefix_{uid}"
+        lyr_2 = f"fc2_prefix_{uid}"
+        lyr_null = f"fc1_null_{uid}"
+        temp_layers = []
 
-        where_2 = f"{arcpy.AddFieldDelimiters(fc_2, field_2)} LIKE '{prefix}%'"
-        arcpy.management.MakeFeatureLayer(fc_2, "fc_2_lyr", where_2)
-        count_2 = int(arcpy.management.GetCount("fc_2_lyr")[0])
+        try:
+            arcpy.AddMessage(f"Non-Legal FC: {fc_1}")
+            arcpy.AddMessage(f"Non-Legal Field: {field_1}")
+            arcpy.AddMessage(f"Legal FC: {fc_2}")
+            arcpy.AddMessage(f"Legal Field: {field_2}")
+            arcpy.AddMessage(f"Prefix: {prefix}")
+            arcpy.AddMessage(f"Is a new prefix? {is_new_prefix}")
+            arcpy.AddMessage(f"Just display value, don't update? {just_display}\n")
 
-        total_prefix_count = count_1 + count_2
+            # Check if prefix already exists in either FC
+            where_1 = f"{arcpy.AddFieldDelimiters(fc_1, field_1)} LIKE '{safe_prefix}%'"
+            arcpy.management.MakeFeatureLayer(fc_1, lyr_1, where_1)
+            temp_layers.append(lyr_1)
+            count_1 = int(arcpy.management.GetCount(lyr_1)[0])
 
-        if total_prefix_count == 0:
-            arcpy.AddWarning(f"{prefix} is a new prefix.")
-            if not is_new_prefix:
-                arcpy.AddError(
-                    'Please rerun the tool with the "This will be a new prefix" box checked.'
-                )
-                return
-        else:
-            arcpy.AddWarning(f"{prefix} already exists in one of the feature classes.\n")
+            where_2 = f"{arcpy.AddFieldDelimiters(fc_2, field_2)} LIKE '{safe_prefix}%'"
+            arcpy.management.MakeFeatureLayer(fc_2, lyr_2, where_2)
+            temp_layers.append(lyr_2)
+            count_2 = int(arcpy.management.GetCount(lyr_2)[0])
+
+            total_prefix_count = count_1 + count_2
+
+            if total_prefix_count == 0:
+                arcpy.AddWarning(f"{prefix} is a new prefix.")
+                if not is_new_prefix:
+                    arcpy.AddError(
+                        'Please rerun the tool with the "This will be a new prefix" box checked.'
+                    )
+                    return
+            else:
+                arcpy.AddWarning(f"{prefix} already exists in one of the feature classes.\n")
+                if is_new_prefix:
+                    arcpy.AddError(
+                        "If you are sure you want to proceed using this prefix, "
+                        'rerun the tool with the "This will be a new prefix" box unchecked.'
+                    )
+                    return
+
+            # Determine the next sequential value
             if is_new_prefix:
-                arcpy.AddError(
-                    "If you are sure you want to proceed using this prefix, "
-                    'rerun the tool with the "This will be a new prefix" box unchecked.'
+                arcpy.AddWarning(
+                    f"{prefix} is a new prefix. Numbering will start at {prefix}1."
                 )
-                return
+                next_value = 1
+            else:
+                arcpy.AddWarning(
+                    f"Searching through {count_1} features with prefix {prefix} "
+                    f"in {os.path.basename(fc_1)}"
+                )
+                arcpy.AddWarning(
+                    f"Searching through {count_2} features with prefix {prefix} "
+                    f"in {os.path.basename(fc_2)}\n"
+                )
 
-        # Determine the next sequential value
-        if is_new_prefix:
-            arcpy.AddWarning(
-                f"{prefix} is a new prefix. Numbering will start at {prefix}1."
-            )
-            next_value = 1
-        else:
-            arcpy.AddWarning(
-                f"Searching through {count_1} features with prefix {prefix} "
-                f"in {os.path.basename(fc_1)}"
-            )
-            arcpy.AddWarning(
-                f"Searching through {count_2} features with prefix {prefix} "
-                f"in {os.path.basename(fc_2)}\n"
-            )
+                suffix_values = []
 
-            the_list = []
+                # Scan non-legal FC  - strip the known prefix to get the numeric suffix
+                with arcpy.da.SearchCursor(lyr_1, [field_1]) as cursor:
+                    for (val,) in cursor:
+                        if val and val.startswith(prefix):
+                            suffix_str = val[len(prefix):]
+                            try:
+                                suffix_values.append(int(suffix_str))
+                            except ValueError:
+                                arcpy.AddWarning(
+                                    f"            {val} does not have an integer suffix...skipping."
+                                )
 
-            # Scan non-legal FC
-            with arcpy.da.SearchCursor("fc_1_lyr", [field_1]) as cursor:
-                for (val,) in cursor:
-                    split_list = val.split("_")
-                    if len(split_list) == 3:
-                        number_suffix = split_list[2]
-                    elif len(split_list) == 4:
-                        number_suffix = split_list[3]
-                    else:
-                        continue
-                    try:
-                        the_list.append(int(number_suffix))
-                    except ValueError:
-                        arcpy.AddWarning(
-                            f"            {val} does not have an integer as a suffix...skipping."
-                        )
+                # Scan legal FC
+                with arcpy.da.SearchCursor(lyr_2, [field_2]) as cursor:
+                    for (val,) in cursor:
+                        if val and val.startswith(prefix):
+                            suffix_str = val[len(prefix):]
+                            try:
+                                suffix_values.append(int(suffix_str))
+                            except ValueError:
+                                arcpy.AddWarning(
+                                    f"            {val} does not have an integer suffix...skipping."
+                                )
 
-            # Scan legal FC
-            with arcpy.da.SearchCursor("fc_2_lyr", [field_2]) as cursor:
-                for (val,) in cursor:
-                    split_list = val.split("_")
-                    if len(split_list) == 3:
-                        number_suffix = split_list[2]
-                    elif len(split_list) == 4:
-                        number_suffix = split_list[3]
-                    else:
-                        continue
-                    try:
-                        the_list.append(int(number_suffix))
-                    except ValueError:
-                        arcpy.AddWarning(
-                            f"            {val} does not have an integer as a suffix...skipping."
-                        )
+                if not suffix_values:
+                    arcpy.AddError("No valid numbered suffixes found in either feature class.")
+                    return
 
-            if not the_list:
-                arcpy.AddError("No valid numbered suffixes found in either feature class.")
-                return
+                highest_suffix = max(suffix_values)
+                next_value = highest_suffix + 1
 
-            highest_suffix = max(the_list)
-            next_value = highest_suffix + 1
+                arcpy.AddWarning(
+                    f"The highest value in either dataset is {prefix}{highest_suffix}. "
+                    f"Numbering for new features will start at {prefix}{next_value}."
+                )
 
-            arcpy.AddWarning(
-                f"The highest value in either dataset is {prefix}{highest_suffix}. "
-                f"Numbering for new features will start at {prefix}{next_value}."
-            )
+            # Update null/empty records in the non-legal FC
+            if not just_display:
+                arcpy.AddMessage(
+                    f"Updating {field_1}, starting with {prefix}{next_value}:"
+                )
 
-        # Update null/empty records in the non-legal FC
-        if not just_display:
-            arcpy.AddMessage(
-                f"Updating {field_1}, starting with {prefix}{next_value}:"
-            )
+                # Determine the workspace for the Editor
+                desc = arcpy.Describe(fc_1)
+                container = desc.path
+                container_desc = arcpy.Describe(container)
+                if container_desc.dataType == "FeatureDataset":
+                    workspace = container_desc.path
+                else:
+                    workspace = container
+                arcpy.AddMessage(f"Workspace: {workspace}")
 
-            fds = os.path.dirname(fc_1)
-            workspace = os.path.dirname(fds) if fds else fc_1
-            arcpy.AddMessage(f"workspace: {fds}")
+                where_null = (
+                    f"{arcpy.AddFieldDelimiters(fc_1, field_1)} = '' OR "
+                    f"{arcpy.AddFieldDelimiters(fc_1, field_1)} IS NULL"
+                )
+                arcpy.management.MakeFeatureLayer(fc_1, lyr_null, where_null)
+                temp_layers.append(lyr_null)
 
-            where_null = (
-                f"{arcpy.AddFieldDelimiters(fc_1, field_1)} = '' OR "
-                f"{arcpy.AddFieldDelimiters(fc_1, field_1)} IS NULL"
-            )
-            arcpy.management.MakeFeatureLayer(fc_1, "fc_1_null_lyr", where_null)
+                update_count = 0
+                edit = arcpy.da.Editor(workspace)
+                edit.startEditing(True, True)
+                try:
+                    edit.startOperation()
 
-            edit = arcpy.da.Editor(workspace)
-            edit.startEditing(True, True)
-            edit.startOperation()
+                    with arcpy.da.UpdateCursor(lyr_null, [field_1]) as cursor:
+                        for row in cursor:
+                            arcpy.AddMessage(f"    {prefix}{next_value}")
+                            row[0] = f"{prefix}{next_value}"
+                            cursor.updateRow(row)
+                            next_value += 1
+                            update_count += 1
 
-            with arcpy.da.UpdateCursor("fc_1_null_lyr", [field_1]) as cursor:
-                for row in cursor:
-                    arcpy.AddMessage(f"    {prefix}{next_value}")
-                    row[0] = f"{prefix}{next_value}"
-                    cursor.updateRow(row)
-                    next_value += 1
+                    edit.stopOperation()
+                    edit.stopEditing(True)
+                except Exception:
+                    edit.stopEditing(False)
+                    raise
 
-            edit.stopOperation()
-            edit.stopEditing(True)
-        else:
-            arcpy.AddWarning("Display only box checked - data was not updated.")
+                arcpy.AddMessage(f"\nDone. Updated {update_count} feature(s).")
+            else:
+                arcpy.AddWarning("Display only box checked - data was not updated.")
+
+        finally:
+            # Clean up temporary feature layers
+            for lyr in temp_layers:
+                try:
+                    arcpy.management.Delete(lyr)
+                except Exception:
+                    pass
 
     def postExecute(self, parameters):
         return
